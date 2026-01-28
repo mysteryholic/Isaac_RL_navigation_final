@@ -1,474 +1,379 @@
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+import sys
+import os
+
+# Add the project root directory to the Python path
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+import argparse
+import yaml
 import numpy as np
-import threading, itertools, math, torch, argparse, datetime, os
-from TD_CBAM import TD3
+import torch
+import cv2
+from collections import deque
 from torch.utils.tensorboard import SummaryWriter
-from replay_memory import ReplayMemory
-from reward import RewardFunction
-from lidar_preprocessing import LidarPreprocessing
-from geometry_msgs.msg import Twist
-from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from std_msgs.msg import Float32MultiArray
-from rclpy.executors import MultiThreadedExecutor
-from isaacsim import SimulationApp
-from potential import PotentialFieldForce, PotentialFieldEnergy
-
-simulation_app = SimulationApp({"headless": True})
-
-import omni
-from omni.isaac.core import World, SimulationContext
-from omni.isaac.core.prims import XFormPrim
-from omni.isaac.core.utils import stage as stage_utils
-from omni.isaac.core.objects import DynamicCylinder
-from pxr import UsdGeom, UsdPhysics, Gf, PhysxSchema, Sdf
-
-scripts_path = os.path.abspath(os.path.dirname(__file__))
-pkg_path = os.path.dirname(scripts_path)
-usd_file_path = os.path.join(pkg_path, "usd/train_model.usd")
-
-ext_manager = omni.kit.app.get_app().get_extension_manager()
-ext_manager.set_extension_enabled_immediate("omni.isaac.ros2_bridge", True)
-world = World(stage_units_in_meters=1.0, physics_dt=1/500, rendering_dt=1/60)
-omni.usd.get_context().open_stage(usd_file_path)
-
-simulation_app.update()
-while stage_utils.is_stage_loading():
-    simulation_app.update()
-
-simulation_context = SimulationContext()
-simulation_context.initialize_physics()
-simulation_context.play()
+from src.env.isaac_env import IsaacEnv
+from src.agents.td3_agent import TD3
+from src.utils.replay_buffer import ReplayBuffer
 
 
-class IsaacEnvROS2(Node):
-    def __init__(self, size, angle_bins: int, z_bins: int):
-        super().__init__('env')
-        self.size = size
-        self.offset = 1.0
+class PathVisualizer:
+    """실시간 경로 시각화 (ROS2 없이 직접 OpenCV 사용)"""
+    def __init__(self, arena_min=-2.5, arena_max=2.5):
+        self.canvas_size = 600
+        self.arena_min = arena_min
+        self.arena_max = arena_max
+        self.arena_size = arena_max - arena_min
+        self.scale = self.canvas_size / self.arena_size
+        self.center = self.canvas_size // 2
         
-        # Basic Parameters Settings
-        self.cmd_vel = Twist()
-        self.pose = np.zeros(3, dtype=np.float32)
-        self.start = np.zeros(2, dtype=np.float32)
-        self.goal = np.array([self.size, self.size], dtype=np.float32)
-        self.euclidean_dist = np.linalg.norm(self.goal - self.start)
-        # self.max_vel = 1.0
-        self.min_vel = 0.5
-        self.max_omega = math.pi / 4
-        self.COLLISION_THRESHOLD = 0.33
-        self.collision_bool = False
-        self.done = False
-        self.remain_dist = self.euclidean_dist
-        self.local_min_dist = self.euclidean_dist
+        self.odom_path = deque(maxlen=5000)
+        self.window_name = 'Path Visualization'
+        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.window_name, 600, 600)
+    
+    def world_to_pixel(self, x, y):
+        # NaN 체크
+        if np.isnan(x) or np.isnan(y):
+            return self.center, self.center
+        px = int(self.center + x * self.scale)
+        py = int(self.center - y * self.scale)
+        return px, py
+    
+    def update(self, robot_pos, robot_yaw, goal_pos, static_obstacles, dynamic_obstacles, lidar_data, episode_num, step, reward, total_steps=0):
+        """시각화 업데이트"""
+        # NaN 체크 - 유효하지 않은 위치면 건너뜀
+        if np.isnan(robot_pos[0]) or np.isnan(robot_pos[1]):
+            return
         
-        # TD3 Network Settings
-        # self.voxel_data = torch.from_numpy(np.zeros((3,z_bins,angle_bins), dtype=np.float32))
-        self.voxel_data=torch.from_numpy(np.zeros((30,2), dtype=np.float32))
-        self.goal_state = torch.from_numpy(self.goal - self.pose[:2])
-        self.next_state = (self.voxel_data, self.goal_state)
-        self.next_state_add= np.array([self.goal[0]-self.pose[0],self.goal[1]-self.pose[1],self.goal[0], self.goal[1], self.pose[2],0.0001],dtype=np.float32)
+        # 경로에 추가
+        self.odom_path.append([robot_pos[0], robot_pos[1]])
         
-        # ROS2 Basic Settings
-        self.qos = QoSProfile(depth=10, reliability = ReliabilityPolicy.RELIABLE, durability = DurabilityPolicy.VOLATILE)
-        self.lidar_subscription = self.create_subscription(Float32MultiArray, '/voxel_data', self.lidar_cb, self.qos)
-        self.local_min_dist_subscription = self.create_subscription(Float32MultiArray, '/local_min_dist', self.min_dist_cb, self.qos)
-        self.publisher_cmd_vel = self.create_publisher(Twist, '/cmd_vel', self.qos)
-        self.publisher_cylinder_coords = self.create_publisher(Float32MultiArray, '/cylinder_coords', self.qos)
-        self.publisher_robot_pose = self.create_publisher(Float32MultiArray, '/robot_pose', self.qos)
+        # 점프 감지 (리셋)
+        if len(self.odom_path) >= 2:
+            dist = np.linalg.norm(np.array(self.odom_path[-1]) - np.array(self.odom_path[-2]))
+            if dist > 0.5:
+                self.odom_path = deque([self.odom_path[-1]], maxlen=5000)
         
-        self.create_timer(0.01, self.cmd_cb)
-        self.create_timer(0.01, self.robot_pose)
-
-    def robot_pose(self):
-        try:
-            robot_prim_path = "/World/mobile_manipulator/base_link/base_body"
-            robot_prim = world.stage.GetPrimAtPath(robot_prim_path)
-            if robot_prim.IsValid():
-                xform = UsdGeom.Xformable(robot_prim)
-                transform_matrix = xform.GetLocalTransformation()
-                translation = transform_matrix.ExtractTranslation()
-                rotation = transform_matrix.ExtractRotation()
-                _, _, yaw = self.axis_angle_to_euler(rotation)
+        # 캔버스 초기화
+        canvas = np.ones((self.canvas_size, self.canvas_size, 3), dtype=np.uint8) * 40
+        
+        # 그리드
+        for i in range(-3, 4):
+            px, _ = self.world_to_pixel(i, 0)
+            cv2.line(canvas, (px, 0), (px, self.canvas_size), (60, 60, 60), 1)
+            _, py = self.world_to_pixel(0, i)
+            cv2.line(canvas, (0, py), (self.canvas_size, py), (60, 60, 60), 1)
+        
+        # 경계 표시
+        for bound in [self.arena_min, self.arena_max]:
+            px, _ = self.world_to_pixel(bound, 0)
+            cv2.line(canvas, (px, 0), (px, self.canvas_size), (100, 100, 100), 2)
+            _, py = self.world_to_pixel(0, bound)
+            cv2.line(canvas, (0, py), (self.canvas_size, py), (100, 100, 100), 2)
+        
+        # 정적 장애물 (빨간색)
+        for obs_pos in static_obstacles:
+            px, py = self.world_to_pixel(obs_pos[0], obs_pos[1])
+            cv2.circle(canvas, (px, py), int(0.15 * self.scale), (0, 0, 255), -1)
+        
+        # 동적 장애물 (노란색)
+        for obs_pos in dynamic_obstacles:
+            px, py = self.world_to_pixel(obs_pos[0], obs_pos[1])
+            cv2.circle(canvas, (px, py), int(0.15 * self.scale), (0, 255, 255), -1)
+        
+        # 경로
+        if len(self.odom_path) >= 2:
+            for i in range(len(self.odom_path) - 1):
+                start = self.world_to_pixel(self.odom_path[i][0], self.odom_path[i][1])
+                end = self.world_to_pixel(self.odom_path[i+1][0], self.odom_path[i+1][1])
+                cv2.line(canvas, start, end, (0, 255, 0), 2)
+        
+        # 목표
+        gx, gy = self.world_to_pixel(goal_pos[0], goal_pos[1])
+        cv2.circle(canvas, (gx, gy), int(0.3 * self.scale), (0, 255, 100), 3)
+        cv2.drawMarker(canvas, (gx, gy), (0, 255, 100), cv2.MARKER_CROSS, 15, 2)
+        
+        # 로봇
+        rx, ry = self.world_to_pixel(robot_pos[0], robot_pos[1])
+        cv2.circle(canvas, (rx, ry), int(0.2 * self.scale), (255, 100, 0), -1)
+        
+        # LiDAR 시각화 (파란색 선)
+        if lidar_data is not None:
+            num_rays = len(lidar_data)
+            # 전방 180도 (-90 ~ +90)
+            angles = np.linspace(-np.pi/2, np.pi/2, num_rays)
+            for i in range(num_rays):
+                dist = lidar_data[i]
+                # 로봇 방향(yaw)을 고려한 레이 각도
+                angle = angles[i] + robot_yaw
                 
-                self.pose = np.array([translation[0], translation[1], yaw], dtype=np.float32)
-                self.remain_dist = np.linalg.norm(self.goal - self.pose[:2])
-                self.publisher_robot_pose.publish(Float32MultiArray(data=[self.pose[0], self.pose[1], yaw]))
-            else:
-                print(f"Error: Robot prim not found at {robot_prim_path}")
-        except Exception as e:
-            print(f"Failed to update robot pose from sim: {str(e)}")
-
-    def axis_angle_to_euler(self, rotation):
-        axis = rotation.axis
-        angle = rotation.angle
+                # 레이 끝점 계산
+                ex = robot_pos[0] + dist * np.cos(angle)
+                ey = robot_pos[1] + dist * np.sin(angle)
+                
+                px, py = self.world_to_pixel(ex, ey)
+                cv2.line(canvas, (rx, ry), (px, py), (255, 255, 0), 1)
         
-        w = np.cos(angle/2)
-        x = axis[0] * np.sin(angle/2)
-        y = axis[1] * np.sin(angle/2)
-        z = axis[2] * np.sin(angle/2)
+        # 정보 표시
+        dist = np.sqrt((robot_pos[0]-goal_pos[0])**2 + (robot_pos[1]-goal_pos[1])**2)
+        cv2.putText(canvas, f"Episode: {episode_num}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(canvas, f"Step: {step}", (10, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(canvas, f"Total Steps: {total_steps}", (10, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+        cv2.putText(canvas, f"Robot: ({robot_pos[0]:.2f}, {robot_pos[1]:.2f})", (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 100), 1)
+        cv2.putText(canvas, f"Goal: ({goal_pos[0]:.2f}, {goal_pos[1]:.2f})", (10, 105), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 100), 1)
+        cv2.putText(canvas, f"Dist: {dist:.2f}m", (10, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+        cv2.putText(canvas, f"Reward: {reward:.2f}", (10, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
         
-        roll = np.arctan2(2*(w*x + y*z), 1 - 2*(x**2 + y**2))
-        pitch = np.arcsin(2*(w*y - z*x))
-        yaw = np.arctan2(2*(w*z + x*y), 1 - 2*(y**2 + z**2))
-        
-        # Normalize angles to be within -pi to pi
-        roll = math.atan2(math.sin(roll), math.cos(roll))
-        pitch = math.atan2(math.sin(pitch), math.cos(pitch))
-        yaw = math.atan2(math.sin(yaw), math.cos(yaw))
-        
-        return roll, pitch, yaw
-
-    def cmd_cb(self):
-        self.publisher_cmd_vel.publish(self.cmd_vel)
-
-    def min_dist_cb(self, msg):
-        self.local_min_dist = msg.data[0]
-
-    def lidar_cb(self, msg):
-        self.angle_bins = msg.layout.dim[0].size
-        self.z_bins = msg.layout.dim[1].size
-        self.angle_min = -math.pi/2
-        self.angle_max = math.pi/2
-        self.angle_bin_size = (self.angle_max - self.angle_min) / self.angle_bins
-        self.z_min = -0.2
-        self.z_max = 2.8
-        self.z_bin_size = (self.z_max - self.z_min) / self.z_bins
-        # self.voxel_data = torch.from_numpy(np.array(msg.data, dtype=np.float32).reshape(3,self.z_bins,self.angle_bins))
-        self.voxel_data=torch.from_numpy(np.array(msg.data, dtype=np.float32).reshape(30,2))
-        self.next_state = self.voxel_data
+        cv2.imshow(self.window_name, canvas)
+        cv2.waitKey(1)
     
-    def parameters_reset(self):
-        self.done = False
-        self.collision_bool = False
-        self.cmd_vel.linear.x = 0.0
-        self.cmd_vel.angular.z = 0.0
-        self.local_min_dist = 10.0
+    def close(self):
+        cv2.destroyAllWindows()
+
+
+def train(args):
+    # 설정 파일 로드
+    config_path = args.config
+    if not os.path.isabs(config_path):
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        config_path = os.path.join(base_dir, args.config)
+
+    with open(config_path, 'r') as f:
+        config = yaml.safe_load(f)
+
+    # USD 경로 설정
+    usd_path = config['env']['usd_path']
+    if not os.path.isabs(usd_path):
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        usd_path = os.path.join(base_dir, usd_path)
     
-    def reset(self):
-        simulation_context.reset()
-        self.parameters_reset()
-        obstacle = Obstacle(self.size)
-        cylinder_coords = obstacle.two_static()
-        # Convert goal to local robot coordinates
-        goal_vector_global = self.goal - self.pose[:2]
-        theta = self.pose[2]  # Robot's yaw angle
-        
-        # Apply rotation matrix to transform to local coordinates
-        goal_vector_local_x = goal_vector_global[0] * np.cos(theta) + goal_vector_global[1] * np.sin(theta)
-        goal_vector_local_y = -goal_vector_global[0] * np.sin(theta) + goal_vector_global[1] * np.cos(theta)
-        
-        self.next_state_add = np.array([goal_vector_local_x, goal_vector_local_y,self.goal[0], self.goal[1], self.pose[2],0.0001],dtype=np.float32)
-        self.cylinder_coords = cylinder_coords
-        self.publish_cylinder_coords(cylinder_coords)
-        return self.next_state, self.next_state_add
+    # 실행 설정 (Config 우선, 없으면 Args 사용)
+    run_config = config.get('run', {})
+    headless = run_config.get('headless', args.headless)
     
-    def publish_cylinder_coords(self, cylinder_coords):
-        try:
-            msg = Float32MultiArray()
-            data = []
-            for coords in cylinder_coords:
-                data.extend(coords[:2])
-            msg.data = data
-            self.publisher_cylinder_coords.publish(msg)
-        except Exception as e:
-            self.get_logger().error(f"Error publishing cylinder coordinates: {str(e)}")
+    # 환경 생성
+    env = IsaacEnv(usd_path=usd_path, config=config['env'], headless=headless)
     
-    def step(self, action, time_steps, max_episode_steps):
-        self.done = False
-        
-        omega = action[0]
-        if np.abs(action[0]) > self.max_omega:
-            omega = np.clip(action[0], -self.max_omega, self.max_omega)
-        
-        self.cmd_vel.linear.x = self.min_vel
-        self.cmd_vel.angular.z = float(omega)
-        
-        simulation_context.step(render=True)
-        
-        # Convert goal to local robot coordinates
-        goal_vector_global = self.goal - self.pose[:2]
-        theta = self.pose[2]  # Robot's yaw angle
-        
-        # Apply rotation matrix to transform to local coordinates
-        goal_vector_local_x = goal_vector_global[0] * np.cos(theta) + goal_vector_global[1] * np.sin(theta)
-        goal_vector_local_y = -goal_vector_global[0] * np.sin(theta) + goal_vector_global[1] * np.cos(theta)
-        
-        self.next_state_add = np.array([goal_vector_local_x, goal_vector_local_y,self.goal[0], self.goal[1], self.pose[2],action[0]],dtype=np.float32)
-        
-        if self.local_min_dist > self.COLLISION_THRESHOLD:
-            self.collision_bool = False
-        elif 0.2 < self.local_min_dist < self.COLLISION_THRESHOLD:
-            self.collision_bool = True
-        reward_function = RewardFunction(self.euclidean_dist, time_steps, max_episode_steps, self.collision_bool)
-        reward, self.done,self.goal_check = reward_function.optimized(self.remain_dist)
-        return self.next_state, self.next_state_add, reward, self.done,self.goal_check, self.cylinder_coords
-
-class Obstacle():
-    def __init__(self, size):
-        self.size = size
-        self.wall_height = 3.0
-        self.wall_thickness = 1.0
-        self.bias = 2
-        self.cylinder_radius = self.size / 50
-        self.cylinder_height = 3.0
-    def create_wall(self):
-        wall_configs = {
-            "bottom": ([ -self.bias + self.wall_thickness / 2, self.size / 2, self.wall_height / 2],
-                       [self.wall_thickness, self.size + 2 * self.bias, self.wall_height]),
-            "top": ([self.size + self.bias - self.wall_thickness / 2, self.size / 2, self.wall_height / 2],
-                    [self.wall_thickness, self.size + 2 * self.bias, self.wall_height]),
-            "left": ([self.size / 2, self.size + self.bias - self.wall_thickness / 2, self.wall_height / 2],
-                     [self.size + self.bias, self.wall_thickness, self.wall_height]),
-            "right": ([self.size / 2, -self.bias + self.wall_thickness / 2, self.wall_height / 2],
-                      [self.size + self.bias, self.wall_thickness, self.wall_height])
-        }
-        for wall_name, (position, scale) in wall_configs.items():
-            wall_prim_path = f"/World/Wall/{wall_name}_wall"
-            wall_xform = XFormPrim(wall_prim_path)
-            cube_geom = UsdGeom.Cube.Define(world.stage, f"{wall_prim_path}/Cube")
-            cube_geom.GetSizeAttr().Set(1.0)
-            UsdPhysics.RigidBodyAPI.Apply(world.stage.GetPrimAtPath(wall_prim_path))
-            UsdPhysics.CollisionAPI.Apply(world.stage.GetPrimAtPath(wall_prim_path))
-            wall_xform.set_world_pose(position)
-            wall_xform.set_local_scale(scale)
-    def create_cylinder(self, prim_path, coords):
-        cylinder_xform = XFormPrim(prim_path)
-        cylinder_geom = UsdGeom.Cylinder.Define(world.stage, f"{prim_path}")
-        cylinder_geom.GetRadiusAttr().Set(self.cylinder_radius)
-        cylinder_geom.GetHeightAttr().Set(self.cylinder_height)
-        UsdPhysics.RigidBodyAPI.Apply(world.stage.GetPrimAtPath(prim_path))
-        UsdPhysics.CollisionAPI.Apply(world.stage.GetPrimAtPath(prim_path))
-        cylinder_xform.set_world_pose(coords, [0, 0, 0, 1])
-    def two_static(self):
-        self.create_wall()
-        cylinder_coords = [
-            [1.0, 4.0, self.cylinder_height / 2],
-            [4.0, 1.0, self.cylinder_height / 2]
-        ]
-        for i, coords in enumerate(cylinder_coords):
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i+1}", coords)
-        return cylinder_coords
-    def three_static(self):
-        self.create_wall()
-        cylinder_coords = [
-            [1.0, 4.0, self.cylinder_height / 2],
-            [2.5, 2.5, self.cylinder_height / 2],
-            [4.0, 1.0, self.cylinder_height / 2]
-        ]
-        for i, coords in enumerate(cylinder_coords):
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i+1}", coords)
-        return cylinder_coords
-    def four_static(self):
-        self.create_wall()
-        cylinder_coords = [
-            [1.0, 4.0, self.cylinder_height / 2],
-            [2.0, 3.0, self.cylinder_height / 2],
-            [3.0, 2.0, self.cylinder_height / 2],
-            [4.0, 1.0, self.cylinder_height / 2]
-        ]
-        for i, coords in enumerate(cylinder_coords):
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i+1}", coords)
-        return cylinder_coords
-    def five_static(self):
-        self.create_wall()
-        cylinder_coords = [
-            [5.0, 0.0, self.cylinder_height / 2],
-            [3.75, 1.25, self.cylinder_height / 2],
-            [2.5, 2.5, self.cylinder_height / 2],
-            [1.25, 3.75, self.cylinder_height / 2],
-            [0.0, 5.0, self.cylinder_height / 2]
-        ]
-        for i, coords in enumerate(cylinder_coords):
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i+1}", coords)
-        return cylinder_coords
-    def two_random(self):
-        self.create_wall()
-        cylinder_coords = []
-        one_side_parts = 4
-        region_size = self.size / one_side_parts
-        obstacle_num = 2
-        for i in range(obstacle_num):
-            coords = [
-                np.random.uniform(0, self.size),
-                np.random.uniform(region_size, self.size - region_size),
-                self.cylinder_height / 2
-            ]
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i}", coords)
-            cylinder_coords.append(coords)
-        return cylinder_coords
-    def three_random(self):
-        self.create_wall()
-        cylinder_coords = []
-        one_side_parts = 4
-        region_size = self.size / one_side_parts
-        obstacle_num = 3
-        for i in range(obstacle_num):
-            coords = [
-                np.random.uniform(0, self.size),
-                np.random.uniform(region_size, self.size - region_size),
-                self.cylinder_height / 2
-            ]
-            self.create_cylinder(f"/World/Obstacles/Cylinder_{i}", coords)
-            cylinder_coords.append(coords)
-        return cylinder_coords
-
-if __name__ == '__main__':
-    expl_decay_steps =(180000)
-    expl_noise=0.2
-    expl_min=math.pi/8
-    eval_count=0
-    rclpy.init(args=None)
-    parser = argparse.ArgumentParser(description='TD3 Args')
-    parser.add_argument('--env-name', default="obstacle_avoidance", help='quadruped_isaac')
-    parser.add_argument('--policy', default="Gaussian", help='Policy Type: Gaussian | Deterministic (default: Gaussian)')
-    parser.add_argument('--eval', type=bool, default=True, help='Evaluates a policy a policy every 10 episode (default: True)')
-    parser.add_argument('--gamma', type=float, default=0.99, metavar='G', help='discount factor for reward (default: 0.99)')
-    parser.add_argument('--tau', type=float, default=0.005, metavar='G', help='target smoothing coefficient(τ) (default: 0.005)')
-    parser.add_argument('--lr', type=float, default=0.0003, metavar='G', help='learning rate (default: 0.0003)')
-    parser.add_argument('--alpha', type=float, default=0.2, metavar='G', help='Temperature parameter α determines the relative importance of the entropy term against the reward (default: 0.2)')
-    parser.add_argument('--policy_freq', type=int, default=2, metavar='G', help='policy frequency for TD3 updates')
-    parser.add_argument('--seed', type=int, default=123456, metavar='N', help='random seed (default: 123456)')
-    parser.add_argument('--batch_size', type=int, default=128, metavar='N', help='batch size (default: 256)')
-    parser.add_argument('--num_steps', type=int, default=12001, metavar='N', help='maximum number of steps (default: 5000)')
-    parser.add_argument('--hidden_size', type=int, default=256, metavar='N', help='hidden size (default: 256)')
-    parser.add_argument('--updates_per_step', type=int, default=1, metavar='N', help='model updates per simulator step (default: 1)')
-    parser.add_argument('--start_steps', type=int, default=500000, metavar='N',help='Steps sampling random actions (default: 10000)')
-    parser.add_argument('--target_update_interval', type=int, default=1, metavar='N', help='Value target update per no. of updates per step (default: 1)')
-    parser.add_argument('--replay_size', type=int, default=400000, metavar='N', help='size of replay buffer (default: 10000000)')
-    parser.add_argument('--automatic_entropy_tuning', type=bool, default=False, metavar='G', help='Automaically adjust α (default: False)')
-    parser.add_argument('--cuda', action="store_true", default=True, help='run on CUDA (default: False)')
-    args = parser.parse_args()
-
-    size = 5.0
-    angle_bins, z_bins,division,num_selectpoints = 180, 10,10,3
-    lidar_preprocessing = LidarPreprocessing(angle_bins, z_bins,division,num_selectpoints)
-    env = IsaacEnvROS2(size, angle_bins, z_bins)
-
-    executor = MultiThreadedExecutor()
-    executor.add_node(lidar_preprocessing)
-    executor.add_node(env)
-    executor_thread = threading.Thread(target=executor.spin, daemon=True)
-    executor_thread.start()
-    rate = env.create_rate(2)
-    td_error=0.01
-
+    # 시드 설정
+    env.reset(seed=args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    # Agent
-    action_space = 1
-    env.get_logger().info(f"state_space:{len(env.next_state)}")
-    env.get_logger().info(f"action_space:{action_space}")
-    env.get_logger().info(f"args : {args}")
-    input_shape = (angle_bins, z_bins,division,num_selectpoints)
-    print(f"env_state_add shape:{len(env.next_state_add)}")
-    print(f"env_state:{env.next_state_add}")
-    agent = TD3(input_shape, len(env.next_state_add), action_space, args)
+    state_dim = env.observation_space.shape[0]
+    action_dim = env.action_space.shape[0]
+    max_action = float(env.action_space.high[0])
+
+    # TD3 정책 초기화
+    td3_config = config['td3'].copy()
+    for key in ['state_dim', 'action_dim', 'max_action', 'batch_size', 'start_timesteps', 'max_timesteps']:
+        if key in td3_config: del td3_config[key]
     
-    file_name = "checkpoints"
-    # try:
-    #     agent.load_checkpoint(pkg_path, file_name)
-    #     env.get_logger().info("Checkpoint loaded successfully.")
-    # except:
-    #     env.get_logger().info("No checkpoint found, start training from scratch.")
+    policy = TD3(state_dim, action_dim, max_action, **td3_config)
+    replay_buffer = ReplayBuffer(state_dim, action_dim)
 
-    writer = SummaryWriter(f'runs/{datetime.datetime.now().strftime("%m%d_%H-%M")}')
+    # 로깅 설정 - 절대 경로 사용
+    log_dir = args.log_dir
+    if not os.path.isabs(log_dir):
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        log_dir = os.path.join(base_dir, log_dir)
+    os.makedirs(log_dir, exist_ok=True)
+    writer = SummaryWriter(log_dir=log_dir)
+    print(f"[Train] TensorBoard 로그 디렉토리: {log_dir}")
+    
+    # 시각화 초기화 (headless가 아닐 때만)
+    # 시각화 초기화
+    visualizer = None
+    enable_visualization = run_config.get('enable_visualization', True)
+    if enable_visualization:
+        arena = config['env'].get('arena', {"x_min": -2.5, "x_max": 2.5})
+        visualizer = PathVisualizer(arena["x_min"], arena["x_max"])
+        visualizer = PathVisualizer(arena["x_min"], arena["x_max"])
+        print("[Train] Path Visualization Enabled")
+        cv2.waitKey(1) # 창 생성 대기
+    
+    state, info = env.reset()
+    
+    # 초기 상태 시각화
+    if visualizer:
+        # LiDAR 데이터 가져오기
+        lidar_data = None
+        if len(state) > 10:
+            lidar_data = state[10:]
+            
+        # 초기 정보 가져오기 (reset에서는 info가 반환되지 않으므로 임시 값 사용하거나 env에서 가져옴)
+        # IsaacEnv.reset()은 (obs, info)를 반환하도록 되어있으나, 현재 코드에서는 _get_observation()만 호출함.
+        # 따라서 env._get_observation() 호출 직후의 상태를 가정.
+        # 정확히는 env.reset()이 info를 반환해야 함. gym api 준수.
+        
+        # 임시로 robot_pos 등은 0으로 두거나 env 내부 변수 접근
+        robot_pos = env._get_robot_position() if hasattr(env, '_get_robot_position') else np.array([0,0])
+        
+        # yaw 계산
+        yaw = info.get('robot_yaw', 0.0)
+            
+        visualizer.update(
+            info.get('robot_pos', [0, 0]),
+            yaw,
+            info.get('goal', [0, 0]),
+            [], # static
+            [], # dynamic
+            lidar_data,
+            0, 0, 0
+        )
 
-    # Memory
-    memory = ReplayMemory(args.replay_size, args.seed)
-    memory.clear()
-    total_numsteps = 0
-    max_episode_steps = 10000000
-    destination=np.array([env.size, env.size], dtype=np.float32)
-    destination[1]=env.goal[1]
-    add_x=1
-    add_y=0
-    angle=np.zeros((1,), dtype=np.float32)
-    try:
-        while rclpy.ok():
-            for i_episode in itertools.count(1):
-                episode_reward = 0
-                episode_steps = 0
-                done = False
-                share = 10000
-                
-                state, state_add = env.reset()
-                print(f"env.pose:{env.pose}, env.goal:{env.goal}")
-                while not done:
-                    print(f"episode step:{episode_steps}, total steps:{total_numsteps},i_episode:{i_episode}")
-                    if expl_noise>expl_min:
-                        expl_noise=expl_noise-((1-expl_noise)/expl_decay_steps)
-                    yaw=env.pose[2]
-                    angle=math.atan2(destination[1]-env.pose[1], destination[0]-env.pose[0])-yaw
-                    
-                    if total_numsteps<20:
-                        action=np.random.uniform(-math.pi/8, math.pi/8, size=action_space)
-                        actor_loss=0
-                    else:
-                        action,actor_loss=agent.select_action(state, state_add)
-                        print(f"origin action:{action}")
-                        # angle=(angle/2).clip(-math.pi/8, math.pi/8)
-                        # action+=angle
-                        # action.clip(-math.pi/2, math.pi/2)
+    done = False
+    episode_reward = 0
+    episode_timesteps = 0
+    episode_num = 0
+    total_collisions = 0
+    total_successes = 0
 
-                        action += np.random.normal(-expl_noise, expl_noise, size=action_space)
-                        action = action.clip(-math.pi/4, math.pi/4)
+    print(f"[Train] 학습 시작 - max_timesteps: {config['td3']['max_timesteps']}")
+    print(f"[Train] Arena: {config['env'].get('arena', {})}")
+    print(f"[Train] Headless: {headless}")
+    print(f"[Train] Visualization: {enable_visualization}")
 
-                    if len(memory) > args.batch_size:
-                        av_critic_loss, av_Q, max_Q,coordinate = agent.update_parameters(memory, args,expl_noise)
+    for t in range(int(config['td3']['max_timesteps'])):
+        episode_timesteps += 1
 
-                        writer.add_scalar('av_critic_loss', av_critic_loss, total_numsteps)
-                        writer.add_scalar('av_Q', av_Q, total_numsteps)
-                        writer.add_scalar('max_Q', max_Q, total_numsteps)
-                    
-                    writer.add_scalar('actor_loss', actor_loss, total_numsteps)
-                        
-                    next_state, next_state_add, reward, done,goal_check,cylinder = env.step(action, episode_steps, max_episode_steps)
-                    episode_steps += 1
-                    total_numsteps += 1
-                    episode_reward += reward
+        # 행동 선택
+        # 첫 번째 에피소드: 직접 목표로 향함 (검증용)
+        if episode_num == 0:
+            # 목표 방향으로 향하는 간단한 비례 제어
+            robot_pos = info.get('robot_pos', [0, 0])
+            robot_yaw = info.get('robot_yaw', 0)
+            goal = info.get('goal', [0, 0])
+            
+            # 목표까지의 각도 계산
+            dx = goal[0] - robot_pos[0]
+            dy = goal[1] - robot_pos[1]
+            target_angle = np.arctan2(dy, dx)
+            
+            # 각도 오차
+            angle_error = target_angle - robot_yaw
+            # -pi ~ pi 범위로 정규화
+            while angle_error > np.pi: angle_error -= 2 * np.pi
+            while angle_error < -np.pi: angle_error += 2 * np.pi
+            
+            # 비례 제어로 각속도 결정 (Kp = 2.0)
+            angular_action = np.clip(2.0 * angle_error / np.pi, -1.0, 1.0)
+            action = np.array([1.0, angular_action])  # 전진 + 방향 조정
+        elif t < config['td3']['start_timesteps']:
+            action = env.action_space.sample()
+        else:
+            action = (
+                policy.select_action(np.array(state))
+                + np.random.normal(0, max_action * 0.1, size=action_dim)
+            ).clip(-max_action, max_action)
 
-                    mask = 1 if episode_steps == max_episode_steps else float(not done)
-                    # state = np.clip(state, 0.0, 5.1)
-                    state_add = np.clip(state_add,-math.pi/2, math.pi/2)
-                    memory.push(state, state_add, action, reward, next_state, next_state_add, mask,td_error)
-                    state = next_state
-                    state_add = next_state_add
+        # 행동 수행
+        next_state, reward, done, truncated, info = env.step(action)
+        done_bool = float(done) if episode_timesteps < env._max_steps else 0
 
-                writer.add_scalar('reward/train', episode_reward, i_episode)
-                print(f"Episode: {i_episode}, total numsteps: {total_numsteps}, episode steps: {episode_steps}, reward: {round(episode_reward, 2)}")
+        # 리플레이 버퍼에 저장
+        replay_buffer.add(state, action, next_state, reward, done_bool)
 
-                if i_episode % 20 == 0 and args.eval is True:
-                    avg_reward = 0.0
-                    episodes = 10
-                    for i  in range(episodes):
-                        print(f"eval episode{i}")
-                        state, state_add = env.reset()
-                        episode_reward = 0
-                        eval_steps = 0
-                        done = False
-                        while not done:
-                            action,actor_loss2= agent.select_action(state, state_add)
-                            next_state, next_state_add, reward, done,goal_check,td_error = env.step(action, eval_steps, max_episode_steps)
-                            episode_reward += reward
+        # 시각화 업데이트
+        if visualizer is not None and episode_timesteps % 2 == 0:  # 매 2스텝마다 업데이트
+            # 정적 장애물
+            static_obstacles = []
+            static_positions = getattr(env, '_static_positions', [])
+            for pos in static_positions:
+                static_obstacles.append([pos[0], pos[1]])
+            
+            # 동적 장애물
+            dynamic_obstacles = []
+            for obs in getattr(env, '_dynamic_obstacles', []):
+                if hasattr(obs, 'get_world_pose'):
+                    pos, _ = obs.get_world_pose()
+                    dynamic_obstacles.append([pos[0], pos[1]])
+            
+            # LiDAR 데이터 가져오기 (마지막 36개)
+            lidar_data = None
+            if len(state) > 10:
+                lidar_data = state[10:]
+            
+            visualizer.update(
+                info.get('robot_pos', [0, 0]),
+                info.get('robot_yaw', 0.0), # info에 yaw 추가 필요
+                info.get('goal', [0, 0]),
+                static_obstacles,
+                dynamic_obstacles,
+                lidar_data,
+                episode_num,
+                episode_timesteps,
+                episode_reward,
+                t + 1  # total_steps
+            )
 
-                            eval_steps += 1
-                            eval_count+=1
-                            state = next_state
-                        avg_reward += episode_reward
-                        writer.add_scalar('evaluation actor loss',actor_loss2,eval_count)
-                    avg_reward /= episodes
+        state = next_state
+        episode_reward += reward
 
-                    writer.add_scalar('avg_reward/test', avg_reward, i_episode)
+        # 에이전트 학습
+        # 에이전트 학습
+        if t >= config['td3']['start_timesteps']:
+            train_metrics = policy.train(replay_buffer, config['td3']['batch_size'])
+            
+            # 학습 지표 로깅
+            if train_metrics:
+                writer.add_scalar('critic_loss', train_metrics['critic_loss'], episode_num)
+                writer.add_scalar('av_Q', train_metrics['avg_Q'], episode_num)
+                writer.add_scalar('max_Q', train_metrics['max_Q'], episode_num)
 
-                    print("--------------------------------------------------------------------------------")
-                    print(f"Test Episodes: {episodes}, Avg. Reward: {round(avg_reward, 2)}")
-                    print("--------------------------------------------------------------------------------")
-                    
-                if i_episode % 20 == 0:
-                    agent.save_checkpoint(pkg_path, file_name, i_episode)
+        if done or truncated:
+            # 통계 업데이트
+            if info.get('collision', False):
+                total_collisions += 1
+            if info.get('goal_reached', False):
+                total_successes += 1
+            
+            # 로깅
+            writer.add_scalar('reward', episode_reward, episode_num)
+            writer.flush() # 데이터 즉시 기록
+            
+            success_rate = total_successes / (episode_num + 1) * 100
+            collision_rate = total_collisions / (episode_num + 1) * 100
+            
+            print(f"[Ep {episode_num+1}] T: {t+1} Steps: {episode_timesteps} "
+                  f"Reward: {episode_reward:.2f} Dist: {info.get('distance', 0):.2f} "
+                  f"Success: {success_rate:.1f}% Collision: {collision_rate:.1f}%")
+            
+            
+            
+            # 리셋
+            state, info = env.reset()
+            done = False
+            episode_reward = 0
+            episode_timesteps = 0
+            episode_num += 1
 
-    except KeyboardInterrupt:
-        print("KeyboardInterrupt")
+            # 모델 저장
+            if episode_num % 100 == 0:
+                # 디렉토리가 없으면 생성
+                os.makedirs(args.log_dir, exist_ok=True)
+                policy.save(f"{args.log_dir}/checkpoint_{episode_num}")
+                print(f"[Train] 체크포인트 저장: {args.log_dir}/checkpoint_{episode_num}")
+
+    # 종료
+    if visualizer:
+        visualizer.close()
+    env.close()
+    writer.close()
+    print("[Train] 학습 완료!")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/config.yaml", help="설정 파일 경로")
+    parser.add_argument("--seed", default=0, type=int, help="랜덤 시드")
+    parser.add_argument("--headless", action="store_true", help="Headless 모드 (GUI 없이)")
+    parser.add_argument("--log_dir", default="runs", help="로그 디렉토리")
+    args = parser.parse_args()
+    
+    # 날짜/시간 기반 로그 디렉토리 생성 (예: runs/0521_05-35)
+    from datetime import datetime
+    timestamp = datetime.now().strftime("%m%d_%H-%M")
+    args.log_dir = os.path.join(args.log_dir, timestamp)
+    
+    print(f"[Train] 로그 디렉토리: {args.log_dir}")
+    
+    train(args)

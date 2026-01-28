@@ -1,0 +1,55 @@
+env:
+  usd_path: "usd/train_model.usd"
+  max_steps: 1000
+  # 로봇 속도 설정 (안정적인 속도)
+  max_linear_vel: 0.5   # m/s (최대 선속도) - 실제 로봇 수준
+  max_angular_vel: 1.0   # rad/s (최대 각속도) - 안정적 회전
+  # 가속도 제한
+  max_linear_accel: 0.2  # (사용 안함, 스무딩 사용)
+  max_angular_accel: 2.0 # (사용 안함, 스무딩 사용)
+  velocity_smoothing: 0.15 # 더 빠른 반응
+  fixed_linear_vel: 0.8  # 고정 전진 속도 (m/s)
+  # 휠 설정 (differential drive)
+  wheel_radius: 0.05    # 휠 반경 (m)
+  wheel_base: 0.4       # 휠 간 거리 (m)
+  max_wheel_velocity: 20.0 # 최대 휠 속도 (rad/s) - 안정적
+  # Arena 크기 (절반으로 축소)
+  arena:
+    x_min: -3.5
+    x_max: 3.5
+    y_min: -3.5
+    y_max: 3.5
+  obstacles:
+    static_count: 2
+    dynamic_count: 1
+    dynamic_speed: 0.1   # 동적 장애물 속도 (m/s)
+  # 물리 설정
+  physics:
+    robot_friction: 2.0   # 로봇 휠 마찰계수 (높을수록 미끄러짐 감소)
+    obstacle_friction: 0.1 # 동적 장애물 마찰계수 (낮을수록 잘 미끄러짐)
+    robot_base_mass: 50.0 # 로봇 베이스 질량 (kg) - 무게중심 낮추기
+    robot_component_mass: 1.0 # 기타 부품 질량 (kg) - 가볍게
+  # LiDAR 설정
+  lidar:
+    num_rays: 72        # 360도 / 5도 = 72개 (해상도 증가)
+    max_range: 3.0      # 최대 감지 거리 (m)
+    min_range: 0.1      # 최소 감지 거리 (m)
+    collision_threshold: 0.15 # 충돌 판정 거리 (m) - 완화된 조건
+
+td3:
+  state_dim: 77         # 5 (Goal dist, cos, sin, lin_vel, ang_vel) + 72 (LiDAR)
+  action_dim: 2
+  max_action: 1.0
+  discount: 0.9
+  tau: 0.005
+  policy_noise: 0.2
+  noise_clip: 0.5
+  policy_freq: 2
+  lr: 0.0003
+  batch_size: 512
+  start_timesteps: 10000 # 초기 데이터 수집 기간 (Critic Loss 0 방지)
+  max_timesteps: 1000000
+
+run:
+  headless: true       # GUI 모드 여부 (true: GUI 없음, false: GUI 있음)
+  enable_visualization: true # OpenCV 경로 시각화 창 사용 여부
